@@ -1,25 +1,55 @@
 name: build-apk
-on:
-  push:
-  workflow_dispatch:
-
+on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Locate Gradle project
+      - name: Locate Gradle project (repo root, subfolder, or inside a zip)
         id: proj
+        shell: bash
         run: |
+          set -euo pipefail
+          root="${GITHUB_WORKSPACE:-$PWD}"
+          tmp="${RUNNER_TEMP:-/tmp}/proj"
           echo "--- files in repo ---"
           git ls-files
           f=$(git ls-files | grep -E '(^|/)settings\.gradle(\.kts)?$' | head -n 1 || true)
-          if [ -z "$f" ]; then
-            echo "::error::No settings.gradle(.kts) found anywhere in the repo. See the file list above."
-            exit 1
+          if [ -n "$f" ]; then
+            dir="$root/$(dirname "$f")"
+            echo "Gradle project found in repo: $dir"
+          else
+            mkdir -p "$tmp"
+            dir=""
+            while IFS= read -r z; do
+              if unzip -Z1 "$root/$z" 2>/dev/null | grep -Eq '(^|/)settings\.gradle(\.kts)?$'; then
+                echo "Gradle project found inside zip: $z"
+                unzip -q -o "$root/$z" -d "$tmp"
+                s=$(find "$tmp" -type f \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
+                dir=$(dirname "$s")
+                break
+              fi
+            done < <(git ls-files | grep -Ei '\.zip$' || true)
+            if [ -z "$dir" ]; then
+              echo "::error::No settings.gradle(.kts) in the repo or in any .zip in it. See the file list above."
+              exit 1
+            fi
           fi
-          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+          echo "dir=$dir" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+
+      - name: Build Stockfish (arm64)
+        env:
+          PROJ: ${{ steps.proj.outputs.dir }}
+        run: |
+          git clone --depth 1 https://github.com/official-stockfish/Stockfish.git
+          export PATH="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          cd Stockfish/src
+          make net
+          make -j build ARCH=armv8 COMP=ndk
+          make strip ARCH=armv8 COMP=ndk || true
+          mkdir -p "$PROJ/app/src/main/jniLibs/arm64-v8a"
+          cp stockfish "$PROJ/app/src/main/jniLibs/arm64-v8a/libstockfish.so"
 
       - uses: actions/setup-java@v4
         with:
@@ -30,18 +60,16 @@ jobs:
         with:
           gradle-version: 8.7
 
-      - name: Check engine binary
-        working-directory: ${{ steps.proj.outputs.dir }}
-        run: |
-          if [ ! -f app/src/main/jniLibs/arm64-v8a/libstockfish.so ]; then
-            echo "::warning::libstockfish.so is missing: the APK will build but show 'Engine missing'."
-          fi
-
       - name: Build debug APK
         working-directory: ${{ steps.proj.outputs.dir }}
         run: gradle assembleDebug --no-daemon
 
+      - name: Collect APK
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "${{ steps.proj.outputs.dir }}"/app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/out/"
+
       - uses: actions/upload-artifact@v4
         with:
           name: chessassist-apk
-          path: ${{ steps.proj.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          path: out/*.apk
